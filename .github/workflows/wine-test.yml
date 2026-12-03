@@ -1,0 +1,61 @@
+name: Wine test (game on Linux)
+
+# Layer-1 test for the phone port: does the PC game start under Wine (the same layer Winlator uses)?
+# Manual only (Actions tab -> "Run workflow"). Uploads Wine logs + screenshots, never the game files.
+# Secret GAME_ZIP_URL = full game zip on our server (kept out of this public repo).
+on:
+  workflow_dispatch:
+
+jobs:
+  wine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Install Wine + tools
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq wine64 wine32:i386 xvfb imagemagick x11-utils unzip > /dev/null
+          wine --version
+
+      - name: Get game (zip + current patch files)
+        env:
+          GAME_ZIP_URL: ${{ secrets.GAME_ZIP_URL }}
+        run: |
+          curl -sSf --limit-rate 8M -o game.zip "$GAME_ZIP_URL"
+          unzip -q game.zip -d g && rm game.zip
+          H=$(echo "$GAME_ZIP_URL" | cut -d/ -f1-3)
+          curl -sSf "$H/manifest.txt" | tr -d '\r' | grep -v '^#' | while IFS=$'\t' read -r md5 size path; do
+            [ -z "$path" ] && continue
+            p=${path//\\//}
+            mkdir -p "g/RayCity-Legend/$(dirname "$p")"
+            curl -sSf -o "g/RayCity-Legend/$p" "$H/files/$p"
+            echo "$md5  g/RayCity-Legend/$p" | md5sum -c --quiet || echo "MD5 MISMATCH $p"
+          done
+          ls g/RayCity-Legend | head -50
+
+      - name: Run RC1598.exe under Wine (90 s, screenshots)
+        run: |
+          mkdir -p out
+          export WINEPREFIX=$PWD/pfx WINEARCH=win64 WINEDLLOVERRIDES="mscoree,mshtml=" DISPLAY=:99
+          Xvfb :99 -screen 0 1280x720x24 & sleep 2
+          WINEDEBUG=-all wineboot -i || true; wineserver -w || true
+          cd g/RayCity-Legend
+          ( WINEDEBUG=err+all,warn+module,+seh,+loaddll timeout 100 wine RC1598.exe > ../../out/wine.log 2>&1; echo "exit=$?" >> ../../out/wine.log ) &
+          cd ../..
+          for i in $(seq -w 1 18); do sleep 5; import -window root out/shot_$i.png 2>/dev/null || true; pgrep -af -i rc1598 >> out/procs.txt || true; echo "--$i" >> out/procs.txt; done
+          xwininfo -root -tree > out/windows.txt 2>&1 || true
+          sleep 15; wineserver -k || true
+          ls -la g/RayCity-Legend/*.log g/RayCity-Legend/*.txt > out/game-logs-list.txt 2>&1 || true
+          cp g/RayCity-Legend/*.log out/ 2>/dev/null || true
+          tail -c 200000 out/wine.log > out/wine-tail.log
+          grep -n -i -E "exception|err:|crash|not found|unimplemented|page fault" out/wine.log | head -300 > out/wine-errors.txt || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wine-test
+          path: |
+            out/*.png
+            out/*.txt
+            out/*.log
